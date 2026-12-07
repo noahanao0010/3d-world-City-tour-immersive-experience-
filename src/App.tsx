@@ -77,6 +77,18 @@ import {
   Model3DConfig,
   DEFAULT_ASSAM_MODEL_SRC
 } from './components/Assam3DConfigModal';
+import {
+  ASSAM_3D_MODEL_CATALOG,
+  MaterialEngineSettings,
+  DEFAULT_MATERIAL_ENGINE_SETTINGS,
+  SAN_FRANCISCO_DEFAULT_ENGINE_SETTINGS,
+  AssamFleetInstance,
+  getVisualPresetById,
+  getMaterialProfileById,
+  classifyAssamLandmarkVisuals,
+  buildAssamFleetAssignments,
+  buildConfiguredGlbBlobUrl,
+} from './engine/assamVisualEngine';
 
 export interface PreferredPlaceItem {
   id: string;
@@ -1013,20 +1025,33 @@ export async function resolveDynamicCity(city: CityConfig): Promise<CityConfig |
         locationBias: cityCoords,
         language: 'en',
         region: existing.regionCode || 'in',
-        maxResultCount: 7,
+        maxResultCount: 10,
         internalUsageAttributionIds: [SOLUTION_ATTRIBUTION_ID],
       });
 
       const resolvedLandmarks: Landmark[] = [];
-      (landmarkPlaces || []).forEach((p: any, idx: number) => {
+      const seenIds = new Set<string>();
+      const isAssamCity = existing.id === 'guwahati';
+
+      (landmarkPlaces || []).forEach((p: any) => {
+        if (resolvedLandmarks.length >= 7) return;
         const coords = extractLatLngFromPlace(p?.location);
         if (!coords || !p?.id) return;
         const cleanLmId = p.id.startsWith('places/') ? p.id.replace('places/', '') : p.id;
+        if (seenIds.has(cleanLmId)) return;
+
+        // Deduplicate places sitting on essentially the same coordinate (< 80m)
+        const tooClose = resolvedLandmarks.some(
+          (prevLm) => getHaversineDistance(prevLm.lat, prevLm.lng, coords.lat, coords.lng) < 0.08
+        );
+        if (tooClose) return;
+        seenIds.add(cleanLmId);
+
+        const idx = resolvedLandmarks.length;
         const lmName = typeof p.displayName === 'object' ? (p.displayName.text || 'Landmark') : (p.displayName || 'Landmark');
         const lmVp = p.viewport
           ? parseAndStoreViewport(cleanLmId, p.viewport, lmName, p.types)
           : null;
-        const palette = DYNAMIC_PIN_PALETTE[idx % DYNAMIC_PIN_PALETTE.length];
         const summary = typeof p.editorialSummary === 'object' ? p.editorialSummary.text : p.editorialSummary;
         const address = p.formattedAddress || `${existing.name}, ${existing.country}`;
         const highlights: string[] = [];
@@ -1034,43 +1059,98 @@ export async function resolveDynamicCity(city: CityConfig): Promise<CityConfig |
         if (typeof p.rating === 'number') highlights.push(`Rating ${p.rating.toFixed(1)} / 5`);
         highlights.push(`${existing.name}, ${existing.country}`);
 
-        resolvedLandmarks.push({
-          id: `${existing.id}-${cleanLmId}`,
-          name: lmName,
-          placeId: cleanLmId,
-          lat: coords.lat,
-          lng: coords.lng,
-          altitude: lmVp ? lmVp.altitudeOffset : 25,
-          heading: (idx * 55) % 360,
-          tilt: lmVp ? lmVp.tilt : 58,
-          camAltitude: lmVp ? lmVp.altitudeOffset + 180 : 220,
-          camRange: lmVp ? lmVp.range : 850,
-          camTilt: lmVp ? lmVp.tilt : 58,
-          camHeading: (idx * 55) % 360,
-          category: formatCategoryFromTypes(p.types),
-          description: summary || address,
-          highlights,
-          iconName: 'landmark',
-          pinColor: palette.color,
-          svgIcon: palette.svg,
-          rating: typeof p.rating === 'number' ? p.rating : undefined,
-          address: p.formattedAddress || undefined,
-        });
+        if (isAssamCity) {
+          const visuals = classifyAssamLandmarkVisuals(
+            lmName,
+            Array.isArray(p.types) ? p.types : [],
+            idx,
+            lmVp?.range,
+            lmVp?.tilt
+          );
+          resolvedLandmarks.push({
+            id: `${existing.id}-${cleanLmId}`,
+            name: lmName,
+            placeId: cleanLmId,
+            lat: coords.lat,
+            lng: coords.lng,
+            altitude: visuals.altitude,
+            markerAltitude: visuals.markerAltitude,
+            heading: visuals.camHeading,
+            tilt: visuals.camTilt,
+            camAltitude: (lmVp ? lmVp.altitudeOffset : visuals.altitude) + 180,
+            camRange: visuals.camRange,
+            camTilt: visuals.camTilt,
+            camHeading: visuals.camHeading,
+            category: visuals.category,
+            description: summary || address,
+            highlights,
+            iconName: 'landmark',
+            pinColor: visuals.pinColor,
+            glyph: visuals.glyph,
+            svgIcon: visuals.svgIcon,
+            rating: typeof p.rating === 'number' ? p.rating : undefined,
+            address: p.formattedAddress || undefined,
+          });
+        } else {
+          const palette = DYNAMIC_PIN_PALETTE[idx % DYNAMIC_PIN_PALETTE.length];
+          resolvedLandmarks.push({
+            id: `${existing.id}-${cleanLmId}`,
+            name: lmName,
+            placeId: cleanLmId,
+            lat: coords.lat,
+            lng: coords.lng,
+            altitude: lmVp ? lmVp.altitudeOffset : 25,
+            heading: (215 + idx * 45) % 360,
+            tilt: lmVp ? lmVp.tilt : 58,
+            camAltitude: lmVp ? lmVp.altitudeOffset + 180 : 220,
+            camRange: lmVp ? lmVp.range : 850,
+            camTilt: lmVp ? lmVp.tilt : 58,
+            camHeading: (215 + idx * 45) % 360,
+            category: formatCategoryFromTypes(p.types),
+            description: summary || address,
+            highlights,
+            iconName: 'landmark',
+            pinColor: palette.color,
+            svgIcon: palette.svg,
+            rating: typeof p.rating === 'number' ? p.rating : undefined,
+            address: p.formattedAddress || undefined,
+          });
+        }
       });
+
+      // Compute centroid & span across all discovered landmarks + city center so the
+      // overview frames Assam just like San Francisco frames the Bay landmarks.
+      let overviewCenter = { lat: cityCoords.lat, lng: cityCoords.lng, altitude: 0 };
+      let calibratedOverviewRange = overviewRange;
+      if (resolvedLandmarks.length >= 2) {
+        const lats = [cityCoords.lat, ...resolvedLandmarks.map((l) => l.lat)];
+        const lngs = [cityCoords.lng, ...resolvedLandmarks.map((l) => l.lng)];
+        const minLat = Math.min(...lats);
+        const maxLat = Math.max(...lats);
+        const minLng = Math.min(...lngs);
+        const maxLng = Math.max(...lngs);
+        overviewCenter = {
+          lat: Number(((minLat + maxLat) / 2).toFixed(6)),
+          lng: Number(((minLng + maxLng) / 2).toFixed(6)),
+          altitude: 0,
+        };
+        const spanMeters = getHaversineDistance(minLat, minLng, maxLat, maxLng) * 1000;
+        calibratedOverviewRange = Math.min(22000, Math.max(11500, Math.round(spanMeters * 1.15)));
+      }
 
       const resolvedCity: CityConfig = {
         ...existing,
         placeId: cleanCityPlaceId,
         initialCam: {
-          center: { lat: cityCoords.lat, lng: cityCoords.lng, altitude: 0 },
-          range: overviewRange,
-          tilt: 32,
+          center: overviewCenter,
+          range: calibratedOverviewRange,
+          tilt: 25,
           heading: 0,
         },
         initialCamMobile: {
-          center: { lat: cityCoords.lat, lng: cityCoords.lng, altitude: 0 },
-          range: Math.round(overviewRange * 1.25),
-          tilt: 24,
+          center: overviewCenter,
+          range: Math.round(calibratedOverviewRange * 1.25),
+          tilt: 18,
           heading: 0,
         },
         landmarks: resolvedLandmarks,
@@ -1610,6 +1690,21 @@ export default function App() {
   modelTiltRef.current = model3DConfig.tilt;
   const modelRollRef = useRef<number>(model3DConfig.roll);
   modelRollRef.current = model3DConfig.roll;
+
+  // Visual Graphic Engine & PBR Material Studio state + 5-model Assam architectural fleet
+  const [materialSettings, setMaterialSettings] = useState<MaterialEngineSettings>(SAN_FRANCISCO_DEFAULT_ENGINE_SETTINGS);
+  const materialSettingsRef = useRef<MaterialEngineSettings>(materialSettings);
+  materialSettingsRef.current = materialSettings;
+
+  const [autoConfigureAssam, setAutoConfigureAssam] = useState<boolean>(true);
+  const autoConfigureAssamRef = useRef<boolean>(true);
+  autoConfigureAssamRef.current = autoConfigureAssam;
+
+  const [assamFleetEnabled, setAssamFleetEnabled] = useState<boolean>(false);
+  const assamFleetEnabledRef = useRef<boolean>(false);
+  assamFleetEnabledRef.current = assamFleetEnabled;
+  const [assamFleetInstances, setAssamFleetInstances] = useState<AssamFleetInstance[]>([]);
+  const fleetModelElementsRef = useRef<globalThis.Map<string, { el: any; rawSrc: string; bakedSig: string }>>(new globalThis.Map());
 
   // Assam Regional 3D Boundary Polygon & Overview state (resolved strictly from Places API)
   const [assamBoundaryEnabled, setAssamBoundaryEnabled] = useState<boolean>(false);
@@ -2414,6 +2509,18 @@ export default function App() {
       return nextDict;
     });
 
+    // Auto-configure all 5 Assam 3D models, PBR materials & Golden Brahmaputra engine when entering Guwahati
+    if (newCity.id === 'guwahati' && autoConfigureAssamRef.current) {
+      applyAutoConfigureForAssam(newCity);
+    } else if (newCity.id !== 'guwahati') {
+      setAssamFleetEnabled(false);
+      assamFleetEnabledRef.current = false;
+      setMaterialSettings(SAN_FRANCISCO_DEFAULT_ENGINE_SETTINGS);
+      if (model3DConfig.src.startsWith('/models/')) {
+        setModel3DConfig((prev) => ({ ...prev, enabled: false }));
+      }
+    }
+
     setFlightStatus(`Flying to ${newCity.name}...`);
 
     if (mapElementRef.current) {
@@ -2729,7 +2836,8 @@ export default function App() {
         map.style.width = '100%';
         map.style.height = '100%';
         map.style.display = 'block';
-        map.style.filter = mapMode === 'ROADMAP' ? 'none' : 'brightness(1.05) contrast(1.05)';
+        const activePreset = getVisualPresetById(materialSettingsRef.current.visualPresetId);
+        map.style.filter = mapMode === 'ROADMAP' ? 'none' : activePreset.mapFilterCss;
         try {
           (map as any).defaultLabelsDisabled = labelsDisabled;
         } catch (labelErr) { }
@@ -2885,6 +2993,11 @@ export default function App() {
         // Mount 3D Markers for the active city with custom SVG pin icons
         mountLandmarkMarkers(map, currentCity.landmarks);
 
+        // If booting directly into Guwahati with Auto-Configure Assam enabled, mount all 5 Assam 3D models & materials
+        if (currentCity.id === 'guwahati' && autoConfigureAssamRef.current) {
+          applyAutoConfigureForAssam(currentCity);
+        }
+
         // Keep initial view as the overview showing all landmarks; tour waits for user interaction on intro overlay
         setFlightStatus(`3D ${currentCity.name} Overview Ready`);
 
@@ -2904,9 +3017,10 @@ export default function App() {
     };
   }, [mapsLoaded]);
 
-  // Update map style mode and visual CSS filter dynamically
+  // Update map style mode and Visual Graphic Engine CSS filter dynamically
   useEffect(() => {
     if (mapElementRef.current) {
+      const preset = getVisualPresetById(materialSettings.visualPresetId);
       try {
         mapElementRef.current.mode = mapMode;
       } catch (e) { }
@@ -2914,14 +3028,15 @@ export default function App() {
         mapElementRef.current.setAttribute('mode', mapMode);
       } catch (e) { }
       try {
-        mapElementRef.current.style.filter = mapMode === 'ROADMAP' ? 'none' : 'brightness(1.05) contrast(1.05)';
+        mapElementRef.current.style.filter = mapMode === 'ROADMAP' ? 'none' : preset.mapFilterCss;
       } catch (e) { }
     }
-  }, [mapMode]);
+  }, [mapMode, materialSettings.visualPresetId, mapReadyCount]);
 
   const handleMapModeChange = (mode: 'HYBRID' | 'SATELLITE' | 'ROADMAP') => {
     setMapMode(mode);
     if (mapElementRef.current) {
+      const preset = getVisualPresetById(materialSettingsRef.current.visualPresetId);
       try {
         mapElementRef.current.mode = mode;
       } catch (e) { }
@@ -2929,7 +3044,7 @@ export default function App() {
         mapElementRef.current.setAttribute('mode', mode);
       } catch (e) { }
       try {
-        mapElementRef.current.style.filter = mode === 'ROADMAP' ? 'none' : 'brightness(1.05) contrast(1.05)';
+        mapElementRef.current.style.filter = mode === 'ROADMAP' ? 'none' : preset.mapFilterCss;
       } catch (e) { }
     }
   };
@@ -3508,7 +3623,19 @@ export default function App() {
     } catch (e) { }
   }, [labelsDisabled, mapsLoaded, mapReadyCount]);
 
-  // Mount / update Model3DInteractiveElement inside Map3DElement
+  // Mount / update focused single Model3DInteractiveElement inside Map3DElement
+  // (Skipped if the multi-model Assam fleet already renders that exact asset & spot, avoiding overlapping geometry)
+  const fleetHandlesFocusedModel =
+    assamFleetEnabled &&
+    assamFleetInstances.some(
+      (inst) =>
+        inst.src === model3DConfig.src &&
+        Math.abs(inst.lat - model3DConfig.lat) < 0.0005 &&
+        Math.abs(inst.lng - model3DConfig.lng) < 0.0005
+    );
+
+  const singleModelMaterialSig = `${model3DConfig.src}|${materialSettings.materialProfileId}|${materialSettings.metalnessBoost.toFixed(2)}|${materialSettings.roughnessOverride.toFixed(2)}|${materialSettings.emissiveIntensity.toFixed(2)}`;
+
   useEffect(() => {
     if (!mapsLoaded || !mapElementRef.current) return;
     const map = mapElementRef.current;
@@ -3525,10 +3652,20 @@ export default function App() {
       }
     };
 
-    if (!model3DConfig.enabled || (model3DConfig.lat === 0 && model3DConfig.lng === 0) || !model3DConfig.src.trim()) {
+    if (
+      fleetHandlesFocusedModel ||
+      !model3DConfig.enabled ||
+      (model3DConfig.lat === 0 && model3DConfig.lng === 0) ||
+      !model3DConfig.src.trim()
+    ) {
       cleanupModel();
-      setModelStatus('idle');
-      setModelError(null);
+      if (!fleetHandlesFocusedModel) {
+        setModelStatus('idle');
+        setModelError(null);
+      } else {
+        setModelStatus('ready');
+        setModelError(null);
+      }
       return;
     }
 
@@ -3548,14 +3685,17 @@ export default function App() {
           return;
         }
 
-        // Recreate element if not mounted or src changed
-        if (!model3DElementRef.current || model3DElementRef.current.parentNode !== map || model3DSrcRef.current !== model3DConfig.src) {
+        const bakedSrc = await buildConfiguredGlbBlobUrl(model3DConfig.src, materialSettings);
+        if (isCancelled || !mapElementRef.current) return;
+
+        // Recreate element if not mounted or material/src changed
+        if (!model3DElementRef.current || model3DElementRef.current.parentNode !== map || model3DSrcRef.current !== singleModelMaterialSig) {
           cleanupModel();
           setModelStatus('loading');
           setModelError(null);
 
           const modelEl = new ModelClass({
-            src: model3DConfig.src,
+            src: bakedSrc,
             position: {
               lat: model3DConfig.lat,
               lng: model3DConfig.lng,
@@ -3576,13 +3716,19 @@ export default function App() {
           });
 
           modelEl.addEventListener('gmp-error', () => {
+            if (bakedSrc !== model3DConfig.src && modelEl.src !== model3DConfig.src) {
+              try {
+                modelEl.src = model3DConfig.src;
+                return;
+              } catch (e) { }
+            }
             setModelStatus('error');
             setModelError('Failed to load 3D glTF/GLB asset (check URL, CORS, or core glTF 2.0 compatibility).');
           });
 
           map.append(modelEl);
           model3DElementRef.current = modelEl;
-          model3DSrcRef.current = model3DConfig.src;
+          model3DSrcRef.current = singleModelMaterialSig;
           setModelStatus('ready');
         } else {
           const modelEl = model3DElementRef.current;
@@ -3614,6 +3760,8 @@ export default function App() {
   }, [
     mapsLoaded,
     mapReadyCount,
+    fleetHandlesFocusedModel,
+    singleModelMaterialSig,
     model3DConfig.enabled,
     model3DConfig.src,
     model3DConfig.lat,
@@ -3626,7 +3774,154 @@ export default function App() {
     model3DConfig.roll,
   ]);
 
-  // Smooth auto-spin animation loop for the 3D rendered model
+  // Mount / synchronize all 5 Assam 3D architectural models (Assam Fleet) onto Map3DElement
+  const fleetMaterialSig = `${materialSettings.materialProfileId}|${materialSettings.metalnessBoost.toFixed(2)}|${materialSettings.roughnessOverride.toFixed(2)}|${materialSettings.emissiveIntensity.toFixed(2)}`;
+
+  useEffect(() => {
+    if (!mapsLoaded || !mapElementRef.current) return;
+    const map = mapElementRef.current;
+
+    const removeAllFleet = () => {
+      fleetModelElementsRef.current.forEach((entry) => {
+        try {
+          if (entry.el && entry.el.parentNode) {
+            entry.el.parentNode.removeChild(entry.el);
+          }
+        } catch (e) { }
+      });
+      fleetModelElementsRef.current.clear();
+    };
+
+    if (!assamFleetEnabled || assamFleetInstances.length === 0) {
+      removeAllFleet();
+      return;
+    }
+
+    let isCancelled = false;
+
+    const syncAssamFleet = async () => {
+      try {
+        const googleMaps = (window as any).google?.maps;
+        if (!googleMaps) return;
+        const maps3dLib = googleMaps.maps3d || (await googleMaps.importLibrary('maps3d'));
+        if (isCancelled || !mapElementRef.current) return;
+
+        const ModelClass = maps3dLib?.Model3DInteractiveElement || maps3dLib?.Model3DElement;
+        if (!ModelClass) return;
+
+        const activeIds = new Set(assamFleetInstances.map((i) => i.modelId));
+        fleetModelElementsRef.current.forEach((entry, modelId) => {
+          if (!activeIds.has(modelId)) {
+            try {
+              if (entry.el?.parentNode) entry.el.parentNode.removeChild(entry.el);
+            } catch (e) { }
+            fleetModelElementsRef.current.delete(modelId);
+          }
+        });
+
+        for (const inst of assamFleetInstances) {
+          if (isCancelled || !mapElementRef.current) return;
+          const isFocusedAsset = model3DConfig.src === inst.src;
+          const effLat = inst.lat;
+          const effLng = inst.lng;
+          const effAlt = isFocusedAsset ? model3DConfig.altitude : inst.altitude;
+          const effAltMode = isFocusedAsset ? model3DConfig.altitudeMode : inst.altitudeMode;
+          const effScale = isFocusedAsset ? model3DConfig.scale : inst.scale;
+          const effHeading = isFocusedAsset ? model3DConfig.heading : inst.heading;
+          const effTilt = isFocusedAsset ? model3DConfig.tilt : inst.tilt;
+          const effRoll = isFocusedAsset ? model3DConfig.roll : inst.roll;
+
+          const itemSig = `${inst.src}|${fleetMaterialSig}`;
+          const existing = fleetModelElementsRef.current.get(inst.modelId);
+
+          if (!existing || existing.el.parentNode !== map || existing.bakedSig !== itemSig) {
+            if (existing?.el?.parentNode) {
+              try {
+                existing.el.parentNode.removeChild(existing.el);
+              } catch (e) { }
+            }
+
+            const bakedSrc = await buildConfiguredGlbBlobUrl(inst.src, materialSettings);
+            if (isCancelled || !mapElementRef.current) return;
+
+            const el = new ModelClass({
+              src: bakedSrc,
+              position: { lat: effLat, lng: effLng, altitude: effAlt },
+              altitudeMode: effAltMode,
+              orientation: { heading: effHeading, tilt: effTilt, roll: effRoll },
+              scale: effScale,
+            });
+
+            el.addEventListener('gmp-click', () => {
+              const matchedLm = inst.landmarkId
+                ? (landmarksListRef.current || []).find((l) => l.id === inst.landmarkId)
+                : null;
+              if (matchedLm && selectAndFlyToLandmarkRef.current) {
+                selectAndFlyToLandmarkRef.current(matchedLm);
+              } else {
+                flyToModelCoordinates(effLat, effLng, effAlt, effScale);
+              }
+              setModel3DConfig((prev) => ({
+                ...prev,
+                enabled: true,
+                src: inst.src,
+                lat: effLat,
+                lng: effLng,
+                altitude: effAlt,
+                altitudeMode: effAltMode,
+                scale: effScale,
+                heading: effHeading,
+                tilt: effTilt,
+                roll: effRoll,
+                anchorLabel: inst.anchorLabel,
+              }));
+              setFlightStatus(`Assam 3D: ${inst.name}`);
+            });
+
+            el.addEventListener('gmp-error', () => {
+              if (bakedSrc !== inst.src && el.src !== inst.src) {
+                try {
+                  el.src = inst.src;
+                } catch (e) { }
+              }
+            });
+
+            map.append(el);
+            fleetModelElementsRef.current.set(inst.modelId, { el, rawSrc: inst.src, bakedSig: itemSig });
+          } else {
+            const el = existing.el;
+            el.position = { lat: effLat, lng: effLng, altitude: effAlt };
+            el.altitudeMode = effAltMode;
+            el.orientation = { heading: effHeading, tilt: effTilt, roll: effRoll };
+            el.scale = effScale;
+          }
+        }
+        setModelStatus('ready');
+      } catch (err) {
+        console.warn('Assam 3D Fleet sync warning:', err);
+      }
+    };
+
+    void syncAssamFleet();
+    return () => {
+      isCancelled = true;
+    };
+  }, [
+    mapsLoaded,
+    mapReadyCount,
+    assamFleetEnabled,
+    assamFleetInstances,
+    fleetMaterialSig,
+    model3DConfig.src,
+    model3DConfig.altitude,
+    model3DConfig.altitudeMode,
+    model3DConfig.scale,
+    model3DConfig.heading,
+    model3DConfig.tilt,
+    model3DConfig.roll,
+  ]);
+
+  // Smooth auto-spin animation loop for the active single or fleet 3D rendered model
   useEffect(() => {
     if (!model3DConfig.enabled || !model3DConfig.autoSpin) return;
     let frameId = 0;
@@ -3648,6 +3943,19 @@ export default function App() {
           };
         } catch (e) { }
       }
+      if (assamFleetEnabledRef.current) {
+        fleetModelElementsRef.current.forEach((entry) => {
+          if (entry.rawSrc === model3DConfig.src && entry.el) {
+            try {
+              entry.el.orientation = {
+                heading: currentHeading,
+                tilt: modelTiltRef.current,
+                roll: modelRollRef.current,
+              };
+            } catch (e) { }
+          }
+        });
+      }
       frameId = requestAnimationFrame(step);
     };
 
@@ -3658,7 +3966,7 @@ export default function App() {
         prev.heading === currentHeading ? prev : { ...prev, heading: Math.round(currentHeading) % 360 }
       );
     };
-  }, [model3DConfig.enabled, model3DConfig.autoSpin]);
+  }, [model3DConfig.enabled, model3DConfig.autoSpin, model3DConfig.src]);
 
   // Mount / remove Assam 3D extent Polygon3DElement from Places API viewport
   useEffect(() => {
@@ -3890,6 +4198,141 @@ export default function App() {
       if (!data) return;
     }
     setAssamBoundaryEnabled((prev) => !prev);
+  };
+
+  /**
+   * Auto-configures all 5 Assam 3D architectural models, Sandstone & Bronze PBR
+   * material profile, and Golden Brahmaputra visual engine preset for Guwahati.
+   */
+  const applyAutoConfigureForAssam = (guwahatiConfig: CityConfig) => {
+    const fleet = buildAssamFleetAssignments(
+      guwahatiConfig.landmarks,
+      guwahatiConfig.initialCam.center,
+      customRangeMultiplierRef.current > 0 ? 1 : 1,
+      customAltitudeOffsetRef.current ?? 0
+    );
+    if (fleet.length === 0) return;
+
+    setAssamFleetInstances(fleet);
+    setAssamFleetEnabled(true);
+    assamFleetEnabledRef.current = true;
+    setMaterialSettings(DEFAULT_MATERIAL_ENGINE_SETTINGS);
+    handleMapModeChange('HYBRID');
+
+    const primaryInst = fleet[0];
+    setModel3DConfig((prev) => ({
+      ...prev,
+      enabled: true,
+      src: primaryInst.src,
+      lat: primaryInst.lat,
+      lng: primaryInst.lng,
+      altitude: primaryInst.altitude,
+      altitudeMode: primaryInst.altitudeMode,
+      scale: primaryInst.scale,
+      heading: primaryInst.heading,
+      tilt: primaryInst.tilt,
+      roll: primaryInst.roll,
+      anchorLabel: primaryInst.anchorLabel,
+    }));
+  };
+
+  const handleAutoConfigureAllAssam = async () => {
+    let guwahatiConfig = getCityConfig('guwahati');
+    if (selectedCityIdRef.current !== 'guwahati') {
+      await handleSelectCity('guwahati');
+      guwahatiConfig = getCityConfig('guwahati');
+    } else if (guwahatiConfig.dynamicQuery && (!guwahatiConfig.placeId || guwahatiConfig.landmarks.length === 0)) {
+      const resolved = await resolveDynamicCity(guwahatiConfig);
+      if (resolved) guwahatiConfig = resolved;
+    }
+    applyAutoConfigureForAssam(guwahatiConfig);
+    setFlightStatus('Assam 5-Model Fleet & Visual Engine Auto-Configured');
+  };
+
+  const handleToggleAssamFleet = async () => {
+    if (!assamFleetEnabled) {
+      let guwahatiConfig = getCityConfig('guwahati');
+      if (guwahatiConfig.dynamicQuery && (!guwahatiConfig.placeId || guwahatiConfig.landmarks.length === 0)) {
+        const resolved = await resolveDynamicCity(guwahatiConfig);
+        if (resolved) guwahatiConfig = resolved;
+      }
+      const fleet = buildAssamFleetAssignments(
+        guwahatiConfig.landmarks,
+        guwahatiConfig.initialCam.center,
+        1,
+        customAltitudeOffsetRef.current ?? 0
+      );
+      if (fleet.length > 0) {
+        setAssamFleetInstances(fleet);
+        setAssamFleetEnabled(true);
+        assamFleetEnabledRef.current = true;
+      }
+    } else {
+      setAssamFleetEnabled(false);
+      assamFleetEnabledRef.current = false;
+    }
+  };
+
+  const handleFlyToFleetInstance = (inst: AssamFleetInstance) => {
+    setModel3DConfig((prev) => ({
+      ...prev,
+      enabled: true,
+      src: inst.src,
+      lat: inst.lat,
+      lng: inst.lng,
+      altitude: inst.altitude,
+      altitudeMode: inst.altitudeMode,
+      scale: inst.scale,
+      heading: inst.heading,
+      tilt: inst.tilt,
+      roll: inst.roll,
+      anchorLabel: inst.anchorLabel,
+    }));
+    const matchedLm = inst.landmarkId
+      ? (landmarksListRef.current || []).find((l) => l.id === inst.landmarkId)
+      : null;
+    if (matchedLm && selectAndFlyToLandmarkRef.current) {
+      selectAndFlyToLandmarkRef.current(matchedLm);
+    } else {
+      flyToModelCoordinates(inst.lat, inst.lng, inst.altitude, inst.scale);
+    }
+  };
+
+  const handleSelectVisualPreset = (presetId: string) => {
+    const preset = getVisualPresetById(presetId);
+    const recProfile = getMaterialProfileById(preset.recommendedMaterialProfileId);
+    handleMapModeChange(preset.mapMode);
+    setMaterialSettings((prev) => ({
+      ...prev,
+      visualPresetId: preset.id,
+      materialProfileId: recProfile.id,
+      metalnessBoost: recProfile.metalnessOffset,
+      roughnessOverride: recProfile.roughnessTarget,
+      emissiveIntensity: recProfile.emissiveIntensity,
+      clearcoat: recProfile.clearcoat,
+    }));
+    setFlightStatus(`Visual Engine: ${preset.name}`);
+  };
+
+  const handleSelectMaterialProfile = (profileId: string) => {
+    const profile = getMaterialProfileById(profileId);
+    setMaterialSettings((prev) => ({
+      ...prev,
+      materialProfileId: profile.id,
+      metalnessBoost: profile.metalnessOffset,
+      roughnessOverride: profile.roughnessTarget,
+      emissiveIntensity: profile.emissiveIntensity,
+      clearcoat: profile.clearcoat,
+    }));
+  };
+
+  const handleResetMaterialSettings = () => {
+    const targetDefaults =
+      selectedCityIdRef.current === 'guwahati'
+        ? DEFAULT_MATERIAL_ENGINE_SETTINGS
+        : SAN_FRANCISCO_DEFAULT_ENGINE_SETTINGS;
+    setMaterialSettings(targetDefaults);
+    handleMapModeChange(getVisualPresetById(targetDefaults.visualPresetId).mapMode);
   };
 
   // Immediate speed adjustment: cycles 1x -> 1.5x -> 2x and immediately speeds up active flight / animation
@@ -5388,7 +5831,7 @@ export default function App() {
                       className={`${
                         isShortLandscape ? 'w-7 h-7 rounded-md' : 'w-9 h-9 sm:w-8 sm:h-8 rounded-xl'
                       } relative flex items-center justify-center transition-all active:scale-90 cursor-pointer shadow-2xs shrink-0 ${
-                        showAltitudeModal || model3DConfig.enabled || assamBoundaryEnabled
+                        showAltitudeModal || model3DConfig.enabled || assamFleetEnabled || assamBoundaryEnabled
                           ? isDarkControls
                             ? 'bg-cyan-500/25 text-cyan-300 border border-cyan-400/60'
                             : 'bg-cyan-100 text-cyan-700 border border-cyan-400'
@@ -5396,13 +5839,13 @@ export default function App() {
                             ? 'bg-[#2b2d30] border border-white/10 text-slate-300 hover:text-cyan-400'
                             : 'bg-slate-100 border border-slate-300 text-slate-700 hover:text-cyan-700'
                       }`}
-                      title="Assam 3D Model & Render Configure"
-                      aria-label="Assam 3D Model and Render Configure"
+                      title="Assam 3D Model, Materials & Visual Engine"
+                      aria-label="Assam 3D Model, Materials and Visual Engine"
                     >
                       <Box className={isShortLandscape ? "w-3.5 h-3.5" : "w-4 h-4"} />
-                      {(model3DConfig.enabled || assamBoundaryEnabled) && (
+                      {(model3DConfig.enabled || assamFleetEnabled || assamBoundaryEnabled) && (
                         <span className="absolute -top-1 -right-1 px-1 py-0.2 rounded-full text-[7.5px] font-black bg-emerald-500 text-slate-950 shadow-2xs leading-none">
-                          3D
+                          {assamFleetEnabled ? '5x' : '3D'}
                         </span>
                       )}
                     </button>
@@ -6038,7 +6481,7 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* ASSAM 3D MODEL & RENDER CONFIGURATOR MODAL */}
+      {/* ASSAM 3D MODEL, MATERIALS & VISUAL ENGINE CONFIGURATOR MODAL */}
       <Assam3DConfigModal
         isOpen={showAltitudeModal}
         onClose={() => setShowAltitudeModal(false)}
@@ -6060,19 +6503,32 @@ export default function App() {
             model3DConfig.scale
           )
         }
-        onResetModelDefaults={() =>
+        onResetModelDefaults={() => {
+          const catalogItem = ASSAM_3D_MODEL_CATALOG.find((m) => m.src === model3DConfig.src) || ASSAM_3D_MODEL_CATALOG[0];
           setModel3DConfig((prev) => ({
             ...prev,
-            src: DEFAULT_ASSAM_MODEL_SRC,
-            altitude: 15,
-            altitudeMode: 'RELATIVE_TO_MESH',
-            scale: 12,
-            heading: 0,
-            tilt: 270,
-            roll: 0,
+            src: catalogItem.src,
+            altitude: catalogItem.defaultAltitude,
+            altitudeMode: catalogItem.altitudeMode,
+            scale: catalogItem.defaultScale,
+            heading: catalogItem.heading,
+            tilt: catalogItem.tilt,
+            roll: catalogItem.roll,
             autoSpin: false,
-          }))
-        }
+          }));
+        }}
+        assamFleetEnabled={assamFleetEnabled}
+        onToggleAssamFleet={handleToggleAssamFleet}
+        assamFleetInstances={assamFleetInstances}
+        onFlyToFleetInstance={handleFlyToFleetInstance}
+        autoConfigureAssam={autoConfigureAssam}
+        onToggleAutoConfigureAssam={() => setAutoConfigureAssam((prev) => !prev)}
+        onAutoConfigureAllAssam={handleAutoConfigureAllAssam}
+        materialSettings={materialSettings}
+        onUpdateMaterialSettings={setMaterialSettings}
+        onSelectVisualPreset={handleSelectVisualPreset}
+        onSelectMaterialProfile={handleSelectMaterialProfile}
+        onResetMaterialSettings={handleResetMaterialSettings}
         assamBoundaryEnabled={assamBoundaryEnabled}
         isLoadingAssamRegion={isLoadingAssamRegion}
         assamRegionResolved={Boolean(assamRegionData)}

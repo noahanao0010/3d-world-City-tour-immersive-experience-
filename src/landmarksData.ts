@@ -2007,18 +2007,18 @@ export const CITIES: CityConfig[] = [
     tagline: 'Gateway to Northeast India & Brahmaputra',
     placeId: '',
     dynamicQuery: 'Guwahati, Assam, India',
-    dynamicLandmarksQuery: 'top landmarks and tourist attractions in Guwahati, Assam, India',
+    dynamicLandmarksQuery: 'Kamakhya Temple, Saraighat Bridge, Umananda Island, Assam State Museum, Srimanta Sankardev Kalakshetra, Nehru Park, Assam State Zoo Guwahati India',
     regionCode: 'in',
     initialCam: {
       center: { lat: 0, lng: 0, altitude: 0 },
-      range: 14000,
-      tilt: 35,
+      range: 18000,
+      tilt: 25,
       heading: 0
     },
     initialCamMobile: {
       center: { lat: 0, lng: 0, altitude: 0 },
-      range: 18000,
-      tilt: 28,
+      range: 24000,
+      tilt: 18,
       heading: 0
     },
     landmarks: LANDMARKS_GUWAHATI
